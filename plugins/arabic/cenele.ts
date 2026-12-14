@@ -170,7 +170,12 @@ class CenelePlugin implements Plugin.PagePlugin {
   ): Promise<Plugin.SourceNovel & { totalPages: number }> {
     const novelUrl = this.resolveUrl(novelPath, true);
     const $ = await this.loadPage(novelUrl);
-    const name = $('h1.nhv-novel-title').first().text().trim();
+    const name =
+      $('h1.nhv-novel-title').first().text().trim() ||
+      $('h1').first().text().replace(/\s+/g, ' ').trim() ||
+      $('meta[property="og:title"]').attr('content')?.split(/[|–-]/)[0].trim() ||
+      $('meta[name="twitter:title"]').attr('content')?.trim() ||
+      '';
     if (!name) {
       throw createPluginError(PluginError.NovelNotFound, {
         message: 'تعذر العثور على صفحة الرواية.',
@@ -247,8 +252,8 @@ class CenelePlugin implements Plugin.PagePlugin {
       chapters = this.oldestFirst(
         this.parseChapterList(
           $,
-          '.nhv-novel-recent__list li.wp-manga-chapter, .listing-chapters_wrap li.wp-manga-chapter',
-        ),
+          '.nhv-novel-recent__list li.wp-manga-chapter, .listing-chapters_wrap li.wp-manga-chapter, .nhv-novel-recent__list li, .listing-chapters_wrap li',
+        ).concat(this.parseChapterAnchors($, novelUrl)),
       );
       novel.totalPages = 1;
     }
@@ -436,7 +441,9 @@ class CenelePlugin implements Plugin.PagePlugin {
     return (
       html.indexOf('nhv-novel-title') >= 0 ||
       html.indexOf('nhvNovelV2') >= 0 ||
-      html.indexOf('reading-content') >= 0
+      html.indexOf('reading-content') >= 0 ||
+      /<h1[\s>]/i.test(html) ||
+      /property=["']og:title["']/i.test(html)
     );
   }
 
@@ -750,6 +757,26 @@ class CenelePlugin implements Plugin.PagePlugin {
       chapters.push(chapter);
     });
     return chapters;
+  }
+
+  private parseChapterAnchors(
+    $: CheerioAPI,
+    novelUrl: string,
+  ): Plugin.ChapterItem[] {
+    const novelPath = this.toPath(novelUrl) || '';
+    const prefix = novelPath.endsWith('/') ? novelPath : `${novelPath}/`;
+    const chapters: Plugin.ChapterItem[] = [];
+    $('a[href]').each((_, element) => {
+      const anchor = $(element);
+      const path = this.toPath(anchor.attr('href'));
+      if (!path || !path.startsWith(prefix) || path === novelPath) return;
+      const name = anchor.text().replace(/\s+/g, ' ').trim();
+      if (!name || !/الفصل|chapter/i.test(name + ' ' + path)) return;
+      chapters.push({ name, path });
+    });
+    const unique = new Map<string, Plugin.ChapterItem>();
+    chapters.forEach(chapter => unique.set(chapter.path, chapter));
+    return Array.from(unique.values());
   }
 
   private chapterNumber(name: string, path: string): number | undefined {
