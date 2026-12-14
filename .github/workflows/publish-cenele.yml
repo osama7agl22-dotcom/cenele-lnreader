@@ -48,7 +48,9 @@ jobs:
           compiled=$(find .js -name cenele.js | head -n 1)
           test -n "$compiled"
           mkdir -p .js/plugins/arabic
-          cp "$compiled" .js/plugins/arabic/cenele.js
+          if [ "$compiled" != ".js/plugins/arabic/cenele.js" ]; then
+            cp "$compiled" .js/plugins/arabic/cenele.js
+          fi
           find .js/plugins -type f ! -path '.js/plugins/arabic/cenele.js' -delete
           USER_CONTENT_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/plugins/v3.0.0" \
             BRANCH="plugins/v3.0.0" \
