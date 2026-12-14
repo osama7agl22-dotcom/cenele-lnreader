@@ -57,7 +57,7 @@ class CenelePlugin implements Plugin.PagePlugin {
   icon = 'src/ar/cenele/icon.png';
   customCSS = 'src/ar/cenele/customCSS.css';
   site = 'https://cenele.com/';
-  version = '1.0.4';
+  version = '1.0.5';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://cenele.com/' },
   };
@@ -168,25 +168,19 @@ class CenelePlugin implements Plugin.PagePlugin {
   async parseNovel(
     novelPath: string,
   ): Promise<Plugin.SourceNovel & { totalPages: number }> {
-    let novelUrl = this.resolveUrl(novelPath, true);
+    const novelUrl = this.resolveUrl(novelPath, true);
+    const requestedPath = this.toPath(novelUrl) || novelPath;
     const $ = await this.loadPage(novelUrl);
-    // The site may redirect legacy novel slugs to a new canonical URL.
-    // Chapter links belong to the canonical path, not necessarily the
-    // original URL selected from a cached/search result.
-    const canonicalHref =
-      $('link[rel="canonical"]').attr('href') ||
-      $('meta[property="og:url"]').attr('content');
-    const canonicalPath = this.toPath(canonicalHref);
-    if (canonicalPath) {
-      novelUrl = new URL(canonicalPath, this.site).toString();
-    }
-    const name =
-      $('h1.nhv-novel-title').first().text().trim() ||
-      $('h1').first().text().replace(/\s+/g, ' ').trim() ||
-      $('meta[property="og:title"]').attr('content')?.split(/[|–-]/)[0].trim() ||
-      $('meta[name="twitter:title"]').attr('content')?.trim() ||
-      '';
-    if (!name) {
+    const heading = $('h1.nhv-novel-title')
+      .first()
+      .text()
+      .replace(/\s+/g, ' ')
+      .trim();
+    const metaTitle = ($('meta[property="og:title"]').attr('content') || '')
+      .split('|')[0]
+      .trim();
+    const name = heading || metaTitle;
+    if (!name || /cloudflare|blocked|attention required/i.test(name)) {
       throw createPluginError(PluginError.NovelNotFound, {
         message: 'تعذر العثور على صفحة الرواية.',
         url: novelUrl,
@@ -204,7 +198,7 @@ class CenelePlugin implements Plugin.PagePlugin {
 
     const meta = this.metaFields($);
     const novel: Plugin.SourceNovel & { totalPages: number } = {
-      path: this.toPath(novelUrl) || novelPath,
+      path: requestedPath,
       name,
       chapters: [],
       totalPages: 1,
@@ -270,10 +264,7 @@ class CenelePlugin implements Plugin.PagePlugin {
       );
       novel.totalPages = 1;
     }
-    novel.chapters = chapters.map(chapter => {
-      chapter.page = '1';
-      return chapter;
-    });
+    novel.chapters = this.uniqueChapters(chapters);
     if (!novel.chapters.length) {
       throw createPluginError(PluginError.EmptyContent, {
         message: chapterLoadError
@@ -305,8 +296,22 @@ class CenelePlugin implements Plugin.PagePlugin {
           url: novelUrl,
         });
       }
-      session = await this.openChapterSession(novelUrl, $);
-      this.sessions.set(path, session);
+      try {
+        session = await this.openChapterSession(novelUrl, $);
+        this.sessions.set(path, session);
+      } catch {
+        if (pageNo !== 1) return { chapters: [] };
+        return {
+          chapters: this.uniqueChapters(
+            this.oldestFirst(
+              this.parseChapterList(
+                $,
+                '.nhv-novel-recent__list li.wp-manga-chapter, .listing-chapters_wrap li.wp-manga-chapter',
+              ),
+            ),
+          ),
+        };
+      }
     }
     const plan = this.pagePlan(session.volumes);
     const target = plan[pageNo - 1];
@@ -409,21 +414,14 @@ class CenelePlugin implements Plugin.PagePlugin {
     return parseHTML(html);
   }
 
-  private documentHeaders(): Record<string, string> {
-    return {
-      Accept:
-        'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-      'Accept-Language': 'ar,en;q=0.8',
-      Referer: this.site,
-    };
-  }
-
   private async fetchDirect(
     url: string,
     search: boolean,
   ): Promise<{ ok: boolean; html: string; finalUrl: string; error?: unknown }> {
     try {
-      const response = await fetchApi(url, { headers: this.documentHeaders() });
+      // Same headers as the library request. Overriding Accept/Referer makes
+      // Cloudflare answer /cont/ with 403 while /novel/ still returns 200.
+      const response = await fetchApi(url);
       checkResponse(response, search ? { search: true } : undefined);
       const html = await response.text();
       const finalUrl = response.url || url;
@@ -453,12 +451,14 @@ class CenelePlugin implements Plugin.PagePlugin {
   }
 
   private hasReadableDocument(html: string): boolean {
+    if (/attention required|sorry, you have been blocked|cf-error-details/i.test(html)) {
+      return false;
+    }
     return (
       html.indexOf('nhv-novel-title') >= 0 ||
       html.indexOf('nhvNovelV2') >= 0 ||
       html.indexOf('reading-content') >= 0 ||
-      /<h1[\s>]/i.test(html) ||
-      /property=["']og:title["']/i.test(html)
+      html.indexOf('nhv-library-card') >= 0
     );
   }
 
@@ -827,11 +827,25 @@ class CenelePlugin implements Plugin.PagePlugin {
     return { postId, nonce };
   }
 
+  private uniqueChapters(
+    chapters: Plugin.ChapterItem[],
+  ): Plugin.ChapterItem[] {
+    const seen = new Set<string>();
+    const unique: Plugin.ChapterItem[] = [];
+    chapters.forEach(chapter => {
+      if (!chapter.path || !chapter.name || seen.has(chapter.path)) return;
+      seen.add(chapter.path);
+      chapter.page = chapter.page || '1';
+      unique.push(chapter);
+    });
+    return unique;
+  }
+
   private oldestFirst(chapters: Plugin.ChapterItem[]): Plugin.ChapterItem[] {
-    if (chapters.length < 2) return chapters;
-    const first = chapters[0].chapterNumber;
-    const last = chapters[chapters.length - 1].chapterNumber;
-    if (first !== undefined && last !== undefined && first > last) {
+    const numbers = chapters
+      .map(chapter => chapter.chapterNumber)
+      .filter((value): value is number => value !== undefined);
+    if (numbers.length >= 2 && numbers[0] > numbers[numbers.length - 1]) {
       return chapters.slice().reverse();
     }
     return chapters;
