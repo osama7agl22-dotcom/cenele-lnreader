@@ -57,7 +57,7 @@ class CenelePlugin implements Plugin.PagePlugin {
   icon = 'src/ar/cenele/icon.png';
   customCSS = 'src/ar/cenele/customCSS.css';
   site = 'https://cenele.com/';
-  version = '1.0.2';
+  version = '1.0.3';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://cenele.com/' },
   };
@@ -237,6 +237,7 @@ class CenelePlugin implements Plugin.PagePlugin {
     if (info.length) novel.info = info;
 
     let chapters: Plugin.ChapterItem[] = [];
+    let chapterLoadError = '';
     try {
       const session = await this.openChapterSession(novelUrl, $);
       this.sessions.set(novel.path, session);
@@ -245,7 +246,9 @@ class CenelePlugin implements Plugin.PagePlugin {
       if (plan.length) {
         chapters = await this.chaptersFor(session, plan[0], novelUrl);
       }
-    } catch {
+    } catch (error) {
+      chapterLoadError =
+        error instanceof Error ? error.message : String(error);
       chapters = [];
     }
     if (!chapters.length) {
@@ -263,7 +266,9 @@ class CenelePlugin implements Plugin.PagePlugin {
     });
     if (!novel.chapters.length) {
       throw createPluginError(PluginError.EmptyContent, {
-        message: 'لا توجد فصول متاحة للزائر في هذه الرواية.',
+        message: chapterLoadError
+          ? `تعذر تحميل فصول الرواية: ${chapterLoadError}`
+          : 'لم يتم العثور على روابط فصول في صفحة الرواية.',
         url: novelUrl,
       });
     }
