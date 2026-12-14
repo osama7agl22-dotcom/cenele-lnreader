@@ -1,0 +1,87 @@
+name: Publish Cenele
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-cenele
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Publish Cenele
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone LNReader toolchain
+        run: git clone --depth 1 https://github.com/LNReader/lnreader-plugins.git /tmp/lnreader-plugins
+
+      - name: Overlay Cenele
+        run: |
+          set -euo pipefail
+          cd /tmp/lnreader-plugins
+          find plugins -mindepth 2 -type f \( -name '*.ts' -o -name '*.js' \) -delete
+          mkdir -p plugins/arabic public/static/src/ar/cenele
+          cp "$GITHUB_WORKSPACE/plugins/arabic/cenele.ts" plugins/arabic/cenele.ts
+          cp "$GITHUB_WORKSPACE/public/static/src/ar/cenele/customCSS.css" public/static/src/ar/cenele/customCSS.css
+          cp "$GITHUB_WORKSPACE/public/static/src/ar/cenele/icon.png" public/static/src/ar/cenele/icon.png
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build manifest
+        run: |
+          set -euo pipefail
+          cd /tmp/lnreader-plugins
+          npm ci --omit=dev --ignore-scripts
+          npx tsc --project tsconfig.production.json --rootDir ./plugins --pretty false
+          compiled=$(find .js -name cenele.js | head -n 1)
+          test -n "$compiled"
+          mkdir -p .js/plugins/arabic
+          cp "$compiled" .js/plugins/arabic/cenele.js
+          find .js/plugins -type f ! -path '.js/plugins/arabic/cenele.js' -delete
+          USER_CONTENT_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/plugins/v3.0.0" \
+            BRANCH="plugins/v3.0.0" \
+            npm run build:manifest
+          node <<'NODE'
+          const fs = require('fs');
+          const list = JSON.parse(fs.readFileSync('.dist/plugins.json', 'utf8'));
+          const only = list.filter(item => item.id === 'cenele');
+          if (!only.length) {
+            console.error('cenele missing', list.map(item => item.id));
+            process.exit(1);
+          }
+          fs.writeFileSync('.dist/plugins.json', JSON.stringify(only, null, 2));
+          fs.writeFileSync('.dist/plugins.min.json', JSON.stringify(only));
+          console.log(JSON.stringify(only, null, 2));
+          NODE
+
+      - name: Publish branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd /tmp/lnreader-plugins
+          rm -rf public/static
+          mkdir -p public/static/src/ar/cenele
+          cp "$GITHUB_WORKSPACE/public/static/src/ar/cenele/customCSS.css" public/static/src/ar/cenele/customCSS.css
+          cp "$GITHUB_WORKSPACE/public/static/src/ar/cenele/icon.png" public/static/src/ar/cenele/icon.png
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan plugins-publish
+          git reset
+          mkdir -p .js/src
+          cp -r .js/plugins .js/src/plugins
+          git add -f public/static .dist .js/src/plugins
+          git commit -m "chore: Publish Cenele"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:plugins/v3.0.0
