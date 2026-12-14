@@ -1,4 +1,4 @@
-import { fetchApi } from '@libs/fetch';
+import { fetchApi, fetchViaWebview } from '@libs/fetch';
 import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
 import {
@@ -57,7 +57,7 @@ class CenelePlugin implements Plugin.PagePlugin {
   icon = 'src/ar/cenele/icon.png';
   customCSS = 'src/ar/cenele/customCSS.css';
   site = 'https://cenele.com/';
-  version = '1.0.0';
+  version = '1.0.1';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://cenele.com/' },
   };
@@ -130,6 +130,7 @@ class CenelePlugin implements Plugin.PagePlugin {
 
   private ajaxUrl = this.site + 'wp-admin/admin-ajax.php';
   private sessions = new Map<string, ChapterSession>();
+  private pageHtml = '';
 
   async popularNovels(
     pageNo: number,
@@ -230,18 +231,31 @@ class CenelePlugin implements Plugin.PagePlugin {
     if (latest) info.push({ label: 'آخر فصل', value: latest });
     if (info.length) novel.info = info;
 
-    const session = await this.openChapterSession(novelUrl, $);
-    this.sessions.set(novel.path, session);
-    const plan = this.pagePlan(session.volumes);
-    novel.totalPages = Math.max(1, plan.length);
-    if (plan.length) {
-      novel.chapters = await this.chaptersFor(session, plan[0], novelUrl);
-    } else {
-      novel.chapters = this.parseChapterList(
-        $,
-        '.nhv-novel-recent__list li.wp-manga-chapter',
-      );
+    let chapters: Plugin.ChapterItem[] = [];
+    try {
+      const session = await this.openChapterSession(novelUrl, $);
+      this.sessions.set(novel.path, session);
+      const plan = this.pagePlan(session.volumes);
+      novel.totalPages = Math.max(1, plan.length);
+      if (plan.length) {
+        chapters = await this.chaptersFor(session, plan[0], novelUrl);
+      }
+    } catch {
+      chapters = [];
     }
+    if (!chapters.length) {
+      chapters = this.oldestFirst(
+        this.parseChapterList(
+          $,
+          '.nhv-novel-recent__list li.wp-manga-chapter, .listing-chapters_wrap li.wp-manga-chapter',
+        ),
+      );
+      novel.totalPages = 1;
+    }
+    novel.chapters = chapters.map(chapter => {
+      chapter.page = '1';
+      return chapter;
+    });
     if (!novel.chapters.length) {
       throw createPluginError(PluginError.EmptyContent, {
         message: 'لا توجد فصول متاحة للزائر في هذه الرواية.',
@@ -352,28 +366,78 @@ class CenelePlugin implements Plugin.PagePlugin {
   };
 
   private async loadPage(url: string, search = false): Promise<CheerioAPI> {
-    const response = await fetchApi(url, {
-      headers: {
-        Accept:
-          'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': 'ar,en;q=0.8',
-        Referer: this.site,
-        'Sec-Fetch-Dest': 'document',
-        'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'same-origin',
-        'Upgrade-Insecure-Requests': '1',
-      },
-    });
-    checkResponse(response, search ? { search: true } : undefined);
-    const html = await response.text();
-    assertNoChallenge(html, url, response.url);
-    if (!html.trim()) {
+    const direct = await this.fetchDirect(url, search);
+    let html = direct.ok ? direct.html : '';
+    if (!html || (this.isContentPath(url) && !this.hasReadableDocument(html))) {
+      const viaWebview = await this.webviewHtml(url);
+      if (
+        viaWebview &&
+        (!this.isContentPath(url) || this.hasReadableDocument(viaWebview))
+      ) {
+        html = viaWebview;
+      }
+    }
+    if (!html.trim() || (this.isContentPath(url) && !this.hasReadableDocument(html))) {
+      if (direct.error) throw direct.error;
       throw createPluginError(PluginError.EmptyContent, {
         message: 'أعاد الموقع صفحة فارغة.',
         url,
       });
     }
+    assertNoChallenge(html, url, direct.finalUrl || url);
+    this.pageHtml = html;
     return parseHTML(html);
+  }
+
+  private documentHeaders(): Record<string, string> {
+    return {
+      Accept:
+        'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'ar,en;q=0.8',
+      Referer: this.site,
+    };
+  }
+
+  private async fetchDirect(
+    url: string,
+    search: boolean,
+  ): Promise<{ ok: boolean; html: string; finalUrl: string; error?: unknown }> {
+    try {
+      const response = await fetchApi(url, { headers: this.documentHeaders() });
+      checkResponse(response, search ? { search: true } : undefined);
+      const html = await response.text();
+      const finalUrl = response.url || url;
+      assertNoChallenge(html, url, finalUrl);
+      return { ok: Boolean(html.trim()), html, finalUrl };
+    } catch (error) {
+      return { ok: false, html: '', finalUrl: url, error };
+    }
+  }
+
+  private async webviewHtml(url: string): Promise<string> {
+    if (typeof fetchViaWebview !== 'function') return '';
+    try {
+      const result = await fetchViaWebview(url, {
+        timeoutMs: 20000,
+        settleMs: 500,
+      });
+      return result && result.html ? result.html : '';
+    } catch {
+      return '';
+    }
+  }
+
+  private isContentPath(url: string): boolean {
+    const path = this.toPath(url) || '';
+    return path.indexOf('/cont/') === 0;
+  }
+
+  private hasReadableDocument(html: string): boolean {
+    return (
+      html.indexOf('nhv-novel-title') >= 0 ||
+      html.indexOf('nhvNovelV2') >= 0 ||
+      html.indexOf('reading-content') >= 0
+    );
   }
 
   private libraryUrl(page: number, order: string, genre: string): string {
@@ -585,12 +649,13 @@ class CenelePlugin implements Plugin.PagePlugin {
     novelUrl: string,
     $: CheerioAPI,
   ): Promise<ChapterSession> {
-    const config = $('script')
+    const scriptText = $('script')
       .toArray()
       .map(element => $(element).text())
       .find(text => text.indexOf('nhvNovelV2') >= 0);
-    const postId = config?.match(/postId":"(\d+)"/)?.[1];
-    let nonce = config?.match(/chaptersNonce":"([a-f0-9]+)"/)?.[1];
+    const config = this.configFromHtml(this.pageHtml || scriptText || '');
+    const postId = config.postId;
+    let nonce = config.nonce;
     if (!postId) {
       throw createPluginError(PluginError.InvalidResponse, {
         message: 'تغيرت بنية صفحة الرواية ولم يعد معرفها متاحاً.',
@@ -712,6 +777,34 @@ class CenelePlugin implements Plugin.PagePlugin {
     return `${match[3]}-${month}-${match[2].padStart(2, '0')}`;
   }
 
+  private configFromHtml(html: string): { postId?: string; nonce?: string } {
+    const at = html.indexOf('nhvNovelV2');
+    const source = at >= 0 ? html.slice(at, at + 4000) : html;
+    const postId = /postId"\s*:\s*"(\d+)"/.exec(source)?.[1];
+    const nonce = /chaptersNonce"\s*:\s*"([a-f0-9]+)"/.exec(source)?.[1];
+    return { postId, nonce };
+  }
+
+  private oldestFirst(chapters: Plugin.ChapterItem[]): Plugin.ChapterItem[] {
+    if (chapters.length < 2) return chapters;
+    const first = chapters[0].chapterNumber;
+    const last = chapters[chapters.length - 1].chapterNumber;
+    if (first !== undefined && last !== undefined && first > last) {
+      return chapters.slice().reverse();
+    }
+    return chapters;
+  }
+
+  private formBody(params: Record<string, string>): string {
+    const parts: string[] = [];
+    Object.keys(params).forEach(key => {
+      parts.push(
+        `${encodeURIComponent(key)}=${encodeURIComponent(params[key] || '')}`,
+      );
+    });
+    return parts.join('&');
+  }
+
   private async chapterRequest(
     session: ChapterSession,
     referer: string,
@@ -758,7 +851,7 @@ class CenelePlugin implements Plugin.PagePlugin {
         'X-Requested-With': 'XMLHttpRequest',
         Referer: referer,
       },
-      body: new URLSearchParams(params).toString(),
+      body: this.formBody(params),
     });
     if (response.status === 404) {
       throw createPluginError(PluginError.NotFound, { url: this.ajaxUrl });
