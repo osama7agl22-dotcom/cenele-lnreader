@@ -57,7 +57,7 @@ class CenelePlugin implements Plugin.PagePlugin {
   icon = 'src/ar/cenele/icon.png';
   customCSS = 'src/ar/cenele/customCSS.css';
   site = 'https://cenele.com/';
-  version = '1.0.5';
+  version = '1.0.6';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://cenele.com/' },
   };
@@ -131,6 +131,9 @@ class CenelePlugin implements Plugin.PagePlugin {
   private ajaxUrl = this.site + 'wp-admin/admin-ajax.php';
   private sessions = new Map<string, ChapterSession>();
   private pageHtml = '';
+  private webviewReady = false;
+  private browserUa =
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
   async popularNovels(
     pageNo: number,
@@ -166,6 +169,40 @@ class CenelePlugin implements Plugin.PagePlugin {
   }
 
   async parseNovel(
+    novelPath: string,
+  ): Promise<Plugin.SourceNovel & { totalPages: number }> {
+    try {
+      return await this.parseNovelUnsafe(novelPath);
+    } catch (error) {
+      return this.failedNovel(novelPath, error);
+    }
+  }
+
+  private failedNovel(
+    novelPath: string,
+    error: unknown,
+  ): Plugin.SourceNovel & { totalPages: number } {
+    const path = this.toPath(this.resolveUrl(novelPath, true)) || novelPath;
+    const detail =
+      error instanceof Error && error.message
+        ? error.message
+        : 'تعذر فتح الرواية.';
+    return {
+      path,
+      name: 'تعذر فتح الرواية',
+      summary: detail,
+      totalPages: 1,
+      chapters: [
+        {
+          name: detail.slice(0, 140),
+          path: `${path}cenele-error/`,
+          page: '1',
+        },
+      ],
+    };
+  }
+
+  private async parseNovelUnsafe(
     novelPath: string,
   ): Promise<Plugin.SourceNovel & { totalPages: number }> {
     const novelUrl = this.resolveUrl(novelPath, true);
@@ -391,25 +428,29 @@ class CenelePlugin implements Plugin.PagePlugin {
   };
 
   private async loadPage(url: string, search = false): Promise<CheerioAPI> {
-    const direct = await this.fetchDirect(url, search);
-    let html = direct.ok ? direct.html : '';
+    let html = '';
+    if (!search && this.isContentPath(url)) {
+      html = await this.webviewDocument(url);
+    }
+    let directError: unknown;
     if (!html || (this.isContentPath(url) && !this.hasReadableDocument(html))) {
-      const viaWebview = await this.webviewHtml(url);
+      const direct = await this.fetchDirect(url, search);
       if (
-        viaWebview &&
-        (!this.isContentPath(url) || this.hasReadableDocument(viaWebview))
+        direct.ok &&
+        (!this.isContentPath(url) || this.hasReadableDocument(direct.html))
       ) {
-        html = viaWebview;
+        html = direct.html;
+      } else {
+        directError = direct.error;
       }
     }
     if (!html.trim() || (this.isContentPath(url) && !this.hasReadableDocument(html))) {
-      if (direct.error) throw direct.error;
+      if (directError) throw directError;
       throw createPluginError(PluginError.EmptyContent, {
         message: 'أعاد الموقع صفحة فارغة.',
         url,
       });
     }
-    assertNoChallenge(html, url, direct.finalUrl || url);
     this.pageHtml = html;
     return parseHTML(html);
   }
@@ -419,9 +460,13 @@ class CenelePlugin implements Plugin.PagePlugin {
     search: boolean,
   ): Promise<{ ok: boolean; html: string; finalUrl: string; error?: unknown }> {
     try {
-      // Same headers as the library request. Overriding Accept/Referer makes
-      // Cloudflare answer /cont/ with 403 while /novel/ still returns 200.
-      const response = await fetchApi(url);
+      const response = await fetchApi(url, {
+        headers: {
+          Accept: '*/*',
+          'Accept-Language': 'ar-SA,ar;q=0.9,en;q=0.8',
+          'User-Agent': this.browserUa,
+        },
+      });
       checkResponse(response, search ? { search: true } : undefined);
       const html = await response.text();
       const finalUrl = response.url || url;
@@ -432,14 +477,32 @@ class CenelePlugin implements Plugin.PagePlugin {
     }
   }
 
-  private async webviewHtml(url: string): Promise<string> {
+  private async webviewDocument(url: string): Promise<string> {
     if (typeof fetchViaWebview !== 'function') return '';
+    const chapter = /^\/cont\/[^/]+\/.+/.test(this.toPath(url) || '');
+    const selector = chapter ? '.reading-content' : 'h1.nhv-novel-title';
     try {
+      if (!this.webviewReady) {
+        try {
+          await fetchViaWebview(`${this.site}novel/`, {
+            timeoutMs: 12000,
+            settleMs: 200,
+            waitForSelector: 'article.nhv-library-card',
+            userAgent: this.browserUa,
+          });
+        } catch {
+          // The novel page is still worth opening if the warm-up fails.
+        }
+        this.webviewReady = true;
+      }
       const result = await fetchViaWebview(url, {
         timeoutMs: 20000,
-        settleMs: 500,
+        settleMs: 300,
+        waitForSelector: selector,
+        userAgent: this.browserUa,
       });
-      return result && result.html ? result.html : '';
+      const html = result && result.html ? result.html : '';
+      return this.hasReadableDocument(html) ? html : '';
     } catch {
       return '';
     }
@@ -905,6 +968,7 @@ class CenelePlugin implements Plugin.PagePlugin {
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
         'X-Requested-With': 'XMLHttpRequest',
+        'User-Agent': this.browserUa,
         Referer: referer,
       },
       body: this.formBody(params),
