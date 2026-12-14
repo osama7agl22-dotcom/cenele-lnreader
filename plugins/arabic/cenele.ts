@@ -57,7 +57,7 @@ class CenelePlugin implements Plugin.PagePlugin {
   icon = 'src/ar/cenele/icon.png';
   customCSS = 'src/ar/cenele/customCSS.css';
   site = 'https://cenele.com/';
-  version = '1.0.3';
+  version = '1.0.4';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://cenele.com/' },
   };
@@ -168,8 +168,18 @@ class CenelePlugin implements Plugin.PagePlugin {
   async parseNovel(
     novelPath: string,
   ): Promise<Plugin.SourceNovel & { totalPages: number }> {
-    const novelUrl = this.resolveUrl(novelPath, true);
+    let novelUrl = this.resolveUrl(novelPath, true);
     const $ = await this.loadPage(novelUrl);
+    // The site may redirect legacy novel slugs to a new canonical URL.
+    // Chapter links belong to the canonical path, not necessarily the
+    // original URL selected from a cached/search result.
+    const canonicalHref =
+      $('link[rel="canonical"]').attr('href') ||
+      $('meta[property="og:url"]').attr('content');
+    const canonicalPath = this.toPath(canonicalHref);
+    if (canonicalPath) {
+      novelUrl = new URL(canonicalPath, this.site).toString();
+    }
     const name =
       $('h1.nhv-novel-title').first().text().trim() ||
       $('h1').first().text().replace(/\s+/g, ' ').trim() ||
