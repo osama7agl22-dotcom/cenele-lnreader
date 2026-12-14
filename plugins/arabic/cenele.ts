@@ -57,7 +57,7 @@ class CenelePlugin implements Plugin.PagePlugin {
   icon = 'src/ar/cenele/icon.png';
   customCSS = 'src/ar/cenele/customCSS.css';
   site = 'https://cenele.com/';
-  version = '1.0.1';
+  version = '1.0.2';
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: { Referer: 'https://cenele.com/' },
   };
