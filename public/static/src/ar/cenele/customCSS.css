@@ -1,0 +1,19 @@
+.reader,
+.chapter-content,
+.chapter,
+.content,
+body {
+  direction: rtl;
+  text-align: right;
+}
+
+p,
+li,
+h1,
+h2,
+h3,
+h4,
+blockquote {
+  direction: rtl;
+  text-align: right;
+}
